@@ -75,7 +75,7 @@ const $ = id => document.getElementById(id);
 const status = t => $("status").textContent = t || "";
 
 const TEXT_MODELS = ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"];
-const TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
+const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
 let selModel = localStorage.getItem("th_text_model");
 if(!TEXT_MODELS.includes(selModel)) selModel = TEXT_MODELS[0];
 let selTts = localStorage.getItem("th_tts_model");
@@ -201,6 +201,8 @@ $("mic").onclick = async () => {
     else if(rec) rec.stop();
     return;
   }
+  $("player").pause();
+  window.speechSynthesis?.cancel();
   if(!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined"){
     startSpeechRecFallback();
     return;
@@ -235,7 +237,8 @@ $("mic").onclick = async () => {
   }
 };
 $("copy").onclick = async () => {
-  await navigator.clipboard.writeText($("out").textContent); status("✅ Copied");
+  try{ await navigator.clipboard.writeText($("out").textContent); status("✅ Copied"); }
+  catch{ status("Long press > Copy"); }
 };
 $("wa").onclick = () => {
   location.href = "https://wa.me/?text=" + encodeURIComponent($("out").textContent);
@@ -245,13 +248,15 @@ $("wa").onclick = () => {
 let audioUrl = null, hearAbort = null, hearSeq = 0;
 let lastTextKey = "", lastTamil = "", lastTtsKey = "";
 function speakFallback(text){
-  speechSynthesis.cancel();
+  const ss = window.speechSynthesis;
+  if(!ss){ status("Voice support illa"); return; }
+  ss.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "ta-IN"; u.rate = 0.95;
-  const v = speechSynthesis.getVoices().find(v => v.lang.toLowerCase().startsWith("ta"));
+  const v = ss.getVoices().find(v => v.lang.toLowerCase().startsWith("ta"));
   if(v) u.voice = v;
   u.onerror = () => status("Tamil voice illa: Settings > Google TTS > Tamil install pannunga");
-  speechSynthesis.speak(u);
+  ss.speak(u);
 }
 async function playPlayer(p){
   p.hidden = false;
@@ -266,9 +271,9 @@ async function playPlayer(p){
 async function speak(text, ttsKey, seq, signal){
   const p = $("player");
   p.pause(); p.currentTime = 0;
-  speechSynthesis.cancel();
+  window.speechSynthesis?.cancel();
   if(audioUrl && lastTtsKey === ttsKey){
-    p.src = audioUrl;
+    if(p.src !== audioUrl) p.src = audioUrl;
     await playPlayer(p);
     return;
   }
@@ -312,9 +317,8 @@ async function hear(text){
   const seq = ++hearSeq;
   const { signal } = hearAbort;
   $("player").pause();
-  speechSynthesis.cancel();
+  window.speechSynthesis?.cancel();
   const textKey = `${selModel}|${text}`;
-  const ttsKey = `${selTts}|${text}`;
   try{
     let ta;
     if(lastTextKey === textKey && lastTamil){
@@ -325,8 +329,8 @@ async function hear(text){
       if(seq !== hearSeq) return;
       lastTextKey = textKey;
       lastTamil = ta;
-      lastTtsKey = "";
     }
+    const ttsKey = `${selTts}|${ta}`;
     $("tamil").textContent = ta; $("tamil").hidden = false;
     await speak(ta, ttsKey, seq, signal);
   }catch(err){
@@ -336,18 +340,19 @@ async function hear(text){
 }
 $("go").onclick = () => hear($("inp").value);
 $("hear").onclick = async () => {
-  // big button: clipboard-la irundhu direct ah padi
+  // big button: clipboard-la irundhu direct ah padi (empty-na input box padi)
   try{
-    const t = await navigator.clipboard.readText();
-    $("inp").value = t; hear(t);
-  }catch{ hear($("inp").value); }
+    const t = (await navigator.clipboard.readText()).trim();
+    if(t){ $("inp").value = t; hear(t); return; }
+  }catch{}
+  hear($("inp").value);
 };
 $("paste").onclick = async () => {
   try{ $("inp").value = await navigator.clipboard.readText(); }catch{ status("Long press > Paste"); }
 };
 
 /* ---------- Share target: WhatsApp -> Share -> this app ---------- */
-speechSynthesis.getVoices();
+window.speechSynthesis?.getVoices();
 const p = new URLSearchParams(location.search);
 const shared = [p.get("title"), p.get("text"), p.get("url")].filter(Boolean).join(" ");
 if(shared){

@@ -7,7 +7,7 @@ const TEXT_MODELS = [
 ];
 const NO_THINKING_MODELS = new Set(["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"]);
 const STT_MODELS = ["gemini-3.5-transcribe", ...TEXT_MODELS];
-const TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
+const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
 const TTS_VOICE = "Aoede";
 
 function prioritize(list, preferred) {
