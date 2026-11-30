@@ -112,17 +112,18 @@ $("menu").onclick = e => {
 };
 document.addEventListener("click", () => { $("menu").hidden = true; });
 
-async function postApi(payload){
+async function postApi(payload, signal){
   const r = await fetch("/api/convert", {
     method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({ ...payload, model: selModel, ttsModel: selTts })
+    body: JSON.stringify({ ...payload, model: selModel, ttsModel: selTts }),
+    signal
   });
   const d = await r.json();
   if(!r.ok) throw new Error(d.error || "Error");
   if(d.model){ activeTextModel = d.model; renderMenu(); }
   return d.out;
 }
-const convert = (text, mode) => postApi({text, mode});
+const convert = (text, mode, signal) => postApi({text, mode}, signal);
 
 /* ---------- 1) Tamil voice -> Thanglish ---------- */
 let rec = null, mr = null, micStream = null, vadTimer = null, maxTimer = null, vadCtx = null, chunks = [], listening = false;
@@ -241,7 +242,8 @@ $("wa").onclick = () => {
 };
 
 /* ---------- 2) Thanglish text -> Tamil script -> Tamil voice ---------- */
-let audioUrl = null;
+let audioUrl = null, hearAbort = null, hearSeq = 0;
+let lastTextKey = "", lastTamil = "", lastTtsKey = "";
 function speakFallback(text){
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
@@ -251,32 +253,46 @@ function speakFallback(text){
   u.onerror = () => status("Tamil voice illa: Settings > Google TTS > Tamil install pannunga");
   speechSynthesis.speak(u);
 }
-async function speak(text){
+async function playPlayer(p){
+  p.hidden = false;
+  p.currentTime = 0;
+  try{
+    await p.play();
+    status("");
+  }catch{
+    status("▶️ Play press pannunga");
+  }
+}
+async function speak(text, ttsKey, seq, signal){
   const p = $("player");
   p.pause(); p.currentTime = 0;
   speechSynthesis.cancel();
+  if(audioUrl && lastTtsKey === ttsKey){
+    p.src = audioUrl;
+    await playPlayer(p);
+    return;
+  }
   status("🔊 ...");
   try{
     const r = await fetch("/api/convert", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({text, mode:"tts", ttsModel: selTts})
+      body: JSON.stringify({text, mode:"tts", ttsModel: selTts}),
+      signal
     });
+    if(seq !== hearSeq) return;
     if(!r.ok) throw new Error("TTS failed");
     const usedTts = r.headers.get("X-Model-Used");
     if(usedTts){ activeTtsModel = usedTts; renderMenu(); }
     const blob = await r.blob();
+    if(seq !== hearSeq) return;
     if(audioUrl) URL.revokeObjectURL(audioUrl);
     audioUrl = URL.createObjectURL(blob);
+    lastTtsKey = ttsKey;
     p.src = audioUrl;
-    p.hidden = false;
-    try{
-      await p.play();
-      status("");
-    }catch{
-      status("▶️ Play press pannunga");
-    }
-  }catch{
-    status("");
+    await playPlayer(p);
+  }catch(err){
+    if(err?.name === "AbortError" || seq !== hearSeq) return;
+    status("🔊 Browser voice");
     speakFallback(text);
   }
 }
@@ -291,14 +307,32 @@ function cleanChat(t){
 async function hear(text){
   text = cleanChat(text || "");
   if(!text){ status("Paste pannunga"); return; }
+  if(hearAbort) hearAbort.abort();
+  hearAbort = new AbortController();
+  const seq = ++hearSeq;
+  const { signal } = hearAbort;
   $("player").pause();
   speechSynthesis.cancel();
-  status("⏳");
+  const textKey = `${selModel}|${text}`;
+  const ttsKey = `${selTts}|${text}`;
   try{
-    const ta = await convert(text, "toTamil");
+    let ta;
+    if(lastTextKey === textKey && lastTamil){
+      ta = lastTamil;
+    }else{
+      status("⏳");
+      ta = await convert(text, "toTamil", signal);
+      if(seq !== hearSeq) return;
+      lastTextKey = textKey;
+      lastTamil = ta;
+      lastTtsKey = "";
+    }
     $("tamil").textContent = ta; $("tamil").hidden = false;
-    await speak(ta);
-  }catch(err){ status("❌ " + err.message); }
+    await speak(ta, ttsKey, seq, signal);
+  }catch(err){
+    if(err?.name === "AbortError" || seq !== hearSeq) return;
+    status("❌ " + err.message);
+  }
 }
 $("go").onclick = () => hear($("inp").value);
 $("hear").onclick = async () => {

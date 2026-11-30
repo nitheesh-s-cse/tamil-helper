@@ -89,6 +89,7 @@ async function synthesizeSpeech(text, preferredTtsModel) {
     const { ok, data } = await callGemini(model, {
       contents: [{ parts: [{ text }] }],
       generationConfig: {
+        temperature: 0.2,
         responseModalities: ["AUDIO"],
         speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } }
       }
