@@ -26,9 +26,31 @@
   .lbl{font-size:13px;opacity:.6;margin:0 0 4px}
   textarea{width:100%;border:2px dashed #999;border-radius:16px;padding:12px;font-size:18px;background:var(--card);color:var(--ink);min-height:80px}
   #status{text-align:center;font-size:18px;min-height:26px}
+  .topbar{display:flex;justify-content:space-between;align-items:center;position:relative;gap:8px}
+  .pill{font-size:12px;opacity:.7;background:var(--card);padding:6px 10px;border-radius:999px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #menuBtn{border:none;background:var(--card);color:var(--ink);width:40px;height:40px;border-radius:12px;font-size:22px;line-height:1;cursor:pointer;display:grid;place-items:center;flex-shrink:0}
+  #menu{position:absolute;top:46px;right:0;width:270px;background:var(--card);border-radius:18px;padding:12px;box-shadow:0 12px 30px rgba(0,0,0,.25);z-index:20;display:flex;flex-direction:column;gap:6px;border:1px solid rgba(128,128,128,.2)}
+  #menu[hidden]{display:none}
+  .mhead{font-size:12px;font-weight:700;opacity:.65;padding:4px 6px 2px;text-transform:uppercase}
+  .mactive{font-size:13px;background:rgba(18,140,126,.12);color:var(--g);padding:8px 10px;border-radius:10px;font-weight:600;word-break:break-word}
+  @media (prefers-color-scheme:dark){.mactive{color:#4ade80;background:rgba(74,222,128,.12);}}
+  .mopt{border:none;background:transparent;color:var(--ink);text-align:left;padding:9px 10px;border-radius:10px;font-size:14px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;width:100%}
+  .mopt:hover,.mopt.sel{background:rgba(128,128,128,.14);font-weight:600}
 </style>
 </head>
 <body>
+
+<div class="topbar">
+  <span class="pill" id="activePill"></span>
+  <button id="menuBtn" aria-label="Model settings">⋮</button>
+  <div id="menu" hidden>
+    <div class="mactive" id="activeInfo"></div>
+    <div class="mhead">Text Model</div>
+    <div id="textModels"></div>
+    <div class="mhead">Voice Model</div>
+    <div id="ttsModels"></div>
+  </div>
+</div>
 
 <button class="big" id="mic"><span class="i">🎤</span>பேசு</button>
 
@@ -52,39 +74,164 @@
 const $ = id => document.getElementById(id);
 const status = t => $("status").textContent = t || "";
 
-async function convert(text, mode){
+const TEXT_MODELS = ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"];
+const TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
+let selModel = localStorage.getItem("th_text_model");
+if(!TEXT_MODELS.includes(selModel)) selModel = TEXT_MODELS[0];
+let selTts = localStorage.getItem("th_tts_model");
+if(!TTS_MODELS.includes(selTts)) selTts = TTS_MODELS[0];
+let activeTextModel = selModel, activeTtsModel = selTts;
+
+function renderMenu(){
+  $("activePill").textContent = "⚡ " + activeTextModel;
+  $("activeInfo").textContent = `Active: ${activeTextModel} | Voice: ${activeTtsModel}`;
+  $("textModels").innerHTML = TEXT_MODELS.map(m =>
+    `<button class="mopt ${m === selModel ? "sel" : ""}" data-t="${m}"><span>${m}</span><span>${m === selModel ? "✓" : ""}</span></button>`
+  ).join("");
+  $("ttsModels").innerHTML = TTS_MODELS.map(m =>
+    `<button class="mopt ${m === selTts ? "sel" : ""}" data-v="${m}"><span>${m}</span><span>${m === selTts ? "✓" : ""}</span></button>`
+  ).join("");
+}
+renderMenu();
+$("menuBtn").onclick = e => { e.stopPropagation(); $("menu").hidden = !$("menu").hidden; };
+$("menu").onclick = e => {
+  e.stopPropagation();
+  const tb = e.target.closest("[data-t]");
+  if(tb){
+    selModel = activeTextModel = tb.dataset.t;
+    localStorage.setItem("th_text_model", selModel);
+    renderMenu(); $("menu").hidden = true;
+    return;
+  }
+  const vb = e.target.closest("[data-v]");
+  if(vb){
+    selTts = activeTtsModel = vb.dataset.v;
+    localStorage.setItem("th_tts_model", selTts);
+    renderMenu(); $("menu").hidden = true;
+  }
+};
+document.addEventListener("click", () => { $("menu").hidden = true; });
+
+async function postApi(payload){
   const r = await fetch("/api/convert", {
     method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({text, mode})
+    body: JSON.stringify({ ...payload, model: selModel, ttsModel: selTts })
   });
   const d = await r.json();
   if(!r.ok) throw new Error(d.error || "Error");
+  if(d.model){ activeTextModel = d.model; renderMenu(); }
   return d.out;
 }
+const convert = (text, mode) => postApi({text, mode});
 
 /* ---------- 1) Tamil voice -> Thanglish ---------- */
-let rec = null, listening = false;
-$("mic").onclick = () => {
+let rec = null, mr = null, micStream = null, vadTimer = null, maxTimer = null, vadCtx = null, chunks = [], listening = false;
+async function showThanglish(th){
+  $("out").textContent = th;
+  $("out").hidden = false; $("outBtns").hidden = false;
+  try{ await navigator.clipboard.writeText(th); status("✅ Copied"); }catch{ status("✅"); }
+}
+function stopMicCleanup(){
+  listening = false;
+  $("mic").classList.remove("on");
+  clearInterval(vadTimer); vadTimer = null;
+  clearTimeout(maxTimer); maxTimer = null;
+  if(vadCtx){ vadCtx.close().catch(() => {}); vadCtx = null; }
+  micStream?.getTracks().forEach(t => t.stop());
+  micStream = null;
+}
+function blobToBase64(blob){
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result.split(",")[1]);
+    fr.onerror = rej;
+    fr.readAsDataURL(blob);
+  });
+}
+function startSpeechRecFallback(){
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if(!SR){ status("Chrome use pannunga"); return; }
-  if(listening){ rec.stop(); return; }
   rec = new SR();
   rec.lang = "ta-IN";
   rec.interimResults = false;
+  rec.maxAlternatives = 5;
   rec.onstart = () => { listening = true; $("mic").classList.add("on"); status("👂 ..."); };
   rec.onend = () => { listening = false; $("mic").classList.remove("on"); };
   rec.onerror = e => status("Mic error: " + e.error);
   rec.onresult = async e => {
-    const tamil = e.results[0][0].transcript;
     status("⏳");
-    try{
-      const th = await convert(tamil, "toThanglish");
-      $("out").textContent = th;
-      $("out").hidden = false; $("outBtns").hidden = false;
-      try{ await navigator.clipboard.writeText(th); status("✅ Copied"); }catch{ status("✅"); }
-    }catch(err){ status("❌ " + err.message); }
+    try{ await showThanglish(await convert(e.results[0][0].transcript, "toThanglish")); }
+    catch(err){ status("❌ " + err.message); }
   };
   rec.start();
+}
+function watchSilence(stream, onSilence){
+  try{
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if(!AC) return;
+    vadCtx = new AC();
+    const src = vadCtx.createMediaStreamSource(stream);
+    const an = vadCtx.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    let spoke = false, silentSince = 0;
+    vadTimer = setInterval(() => {
+      an.getByteTimeDomainData(buf);
+      let sum = 0;
+      for(let i = 0; i < buf.length; i++){
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      if(rms > 0.015){
+        if(!spoke){ spoke = true; status("🎙️ ..."); }
+        silentSince = 0;
+      }else if(spoke){
+        silentSince = silentSince || Date.now();
+        if(Date.now() - silentSince > 1400) onSilence();
+      }
+    }, 100);
+  }catch{}
+}
+$("mic").onclick = async () => {
+  if(listening){
+    if(mr && mr.state !== "inactive") mr.stop();
+    else if(rec) rec.stop();
+    return;
+  }
+  if(!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined"){
+    startSpeechRecFallback();
+    return;
+  }
+  try{
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const mime = ["audio/webm;codecs=opus","audio/webm","audio/mp4"].find(m => MediaRecorder.isTypeSupported(m));
+    mr = new MediaRecorder(micStream, mime ? { mimeType: mime } : undefined);
+    chunks = [];
+    const stopRec = () => { if(mr && mr.state !== "inactive") mr.stop(); };
+    mr.ondataavailable = e => { if(e.data.size) chunks.push(e.data); };
+    mr.onstop = async () => {
+      stopMicCleanup();
+      const blob = new Blob(chunks, { type: mr.mimeType || "audio/webm" });
+      if(blob.size < 400){ status("Konjam satham ah pesunga"); return; }
+      status("⏳");
+      try{
+        const audio = await blobToBase64(blob);
+        const th = await postApi({ audio, mimeType: blob.type, mode: "audioToThanglish" });
+        await showThanglish(th);
+      }catch(err){ status("❌ " + err.message); }
+    };
+    mr.start();
+    listening = true;
+    $("mic").classList.add("on");
+    status("👂 ...");
+    watchSilence(micStream, stopRec);
+    maxTimer = setTimeout(stopRec, 25000);
+  }catch(err){
+    stopMicCleanup();
+    status("Mic error: " + (err.message || "Permission allow pannunga"));
+  }
 };
 $("copy").onclick = async () => {
   await navigator.clipboard.writeText($("out").textContent); status("✅ Copied");
@@ -112,9 +259,11 @@ async function speak(text){
   try{
     const r = await fetch("/api/convert", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({text, mode:"tts"})
+      body: JSON.stringify({text, mode:"tts", ttsModel: selTts})
     });
     if(!r.ok) throw new Error("TTS failed");
+    const usedTts = r.headers.get("X-Model-Used");
+    if(usedTts){ activeTtsModel = usedTts; renderMenu(); }
     const blob = await r.blob();
     if(audioUrl) URL.revokeObjectURL(audioUrl);
     audioUrl = URL.createObjectURL(blob);

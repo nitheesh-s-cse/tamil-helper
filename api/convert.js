@@ -1,7 +1,20 @@
 const BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
-const TEXT_MODEL = "gemini-flash-lite-latest";
-const TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
+const TEXT_MODELS = [
+  "gemini-3.1-flash-lite",
+  "gemini-3-flash-preview",
+  "gemini-3.6-flash",
+  "gemini-3.8-flash"
+];
+const NO_THINKING_MODELS = new Set(["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"]);
+const STT_MODELS = ["gemini-3.5-transcribe", ...TEXT_MODELS];
+const TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"];
 const TTS_VOICE = "Aoede";
+
+function prioritize(list, preferred) {
+  return preferred && list.includes(preferred)
+    ? [preferred, ...list.filter(m => m !== preferred)]
+    : list;
+}
 
 function pcmToWav(pcmBuffer, sampleRate = 24000, channels = 1) {
   const header = Buffer.alloc(44);
@@ -31,27 +44,48 @@ async function callGemini(model, body) {
   return { ok: r.ok, status: r.status, data: await r.json() };
 }
 
-async function convertText(text, mode) {
-  const prompt = mode === "toThanglish"
-    ? `Convert this Tamil text to casual Thanglish (Tamil written in English letters, the way people type on WhatsApp). Keep the same meaning and tone. Output ONLY the converted text, nothing else.\n\n${text}`
-    : `Convert this casual Thanglish WhatsApp message into natural everyday spoken Tamil (பேச்சுத் தமிழ் / colloquial conversational Tamil, NOT formal or literary Tamil) so it sounds smooth and natural when spoken aloud. Write English words phonetically in Tamil script (e.g., ஓகே, ஆபீஸ், மீட்டிங், மெசேஜ்) so they flow naturally in speech. Use natural commas and periods for speech pauses. Keep multiple messages in order on separate lines. Ignore timestamps and sender names. Remove emojis. Output ONLY the Tamil text, nothing else.\n\n${text}`;
-
-  const { data } = await callGemini(TEXT_MODEL, {
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: { temperature: 0.2 }
-  });
-  const out = data?.candidates?.[0]?.content?.parts
-    ?.filter(p => !p.thought)
-    .map(p => p.text)
-    .join("")
-    .trim();
-  if (!out) throw new Error(data?.error?.message || "Empty reply");
-  return out;
+async function generateText(models, parts, temperature = 0.1) {
+  let lastErr = "Empty reply";
+  for (const model of models) {
+    const generationConfig = { temperature };
+    if (NO_THINKING_MODELS.has(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    const { ok, data } = await callGemini(model, {
+      contents: [{ parts }],
+      generationConfig
+    });
+    const out = data?.candidates?.[0]?.content?.parts
+      ?.filter(p => !p.thought)
+      .map(p => p.text)
+      .join("")
+      .trim();
+    if (ok && out) return { out, model };
+    lastErr = data?.error?.message || lastErr;
+  }
+  throw new Error(lastErr);
 }
 
-async function synthesizeSpeech(text) {
+async function convertText(text, mode, preferredModel) {
+  const prompt = mode === "toThanglish"
+    ? `Convert this Tamil text to casual Thanglish (spoken Tamil words written in English letters, the way people type on WhatsApp, e.g., "naan veetuku vandhuten", "enna panringa"). Do NOT translate Tamil into English—transliterate the Tamil words naturally and keep any English words as English. Output ONLY the Thanglish text, nothing else.\n\n${text}`
+    : `Convert this casual Thanglish WhatsApp message into natural everyday spoken Tamil (பேச்சுத் தமிழ்) so it can be read aloud accurately. NEVER guess or replace an English word, slang, or name with a different Tamil word (for example: "Periods" -> "பீரியட்ஸ்", NEVER "பெரியம்மா"; "ammu" -> "அம்மு"; "la irunthu" -> "ல இருந்து"). Transliterate every English word and name faithfully into Tamil script. Use natural commas for speech pauses. Keep multiple messages in order on separate lines. Ignore timestamps and sender names. Remove emojis. Output ONLY the Tamil text, nothing else.\n\n${text}`;
+  return generateText(prioritize(TEXT_MODELS, preferredModel), [{ text: prompt }], 0.1);
+}
+
+async function audioToThanglish(audio, mimeType, preferredModel) {
+  const cleanMime = (mimeType || "audio/webm").split(";")[0].trim();
+  const prompt = `Listen carefully to the Tamil / Tanglish speech in this audio. Transcribe word-for-word exactly what the speaker said (keep mixed English words as English). Output ONLY the transcription, nothing else.`;
+  const { out: transcript, model: sttModel } = await generateText(
+    STT_MODELS,
+    [{ inlineData: { mimeType: cleanMime, data: audio } }, { text: prompt }],
+    0
+  );
+  if (/[\u0B80-\u0BFF]/.test(transcript)) return convertText(transcript, "toThanglish", preferredModel);
+  return { out: transcript, model: sttModel };
+}
+
+async function synthesizeSpeech(text, preferredTtsModel) {
   let lastErr = "TTS failed";
-  for (const model of TTS_MODELS) {
+  for (const model of prioritize(TTS_MODELS, preferredTtsModel)) {
     const { ok, data } = await callGemini(model, {
       contents: [{ parts: [{ text }] }],
       generationConfig: {
@@ -69,7 +103,7 @@ async function synthesizeSpeech(text) {
         audio = pcmToWav(audio, rateMatch ? Number(rateMatch[1]) : 24000, chMatch ? Number(chMatch[1]) : 1);
         mime = "audio/wav";
       }
-      return { audio, mime };
+      return { audio, mime, model };
     }
     lastErr = data?.error?.message || lastErr;
   }
@@ -78,21 +112,28 @@ async function synthesizeSpeech(text) {
 
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ error: "POST only" });
-  const { text, mode } = req.body || {};
-  if (!text || !["toThanglish", "toTamil", "tts"].includes(mode))
+  const { text, mode, audio, mimeType, model, ttsModel } = req.body || {};
+  if (!["toThanglish", "toTamil", "tts", "audioToThanglish"].includes(mode))
     return res.status(400).json({ error: "Bad request" });
   if (!process.env.GEMINI_KEY)
     return res.status(500).json({ error: "GEMINI_KEY set pannala" });
 
   try {
+    if (mode === "audioToThanglish") {
+      if (!audio) return res.status(400).json({ error: "Audio missing" });
+      const { out, model: used } = await audioToThanglish(audio, mimeType, model);
+      return res.status(200).json({ out, model: used });
+    }
+    if (!text) return res.status(400).json({ error: "Bad request" });
     if (mode === "tts") {
-      const { audio, mime } = await synthesizeSpeech(text);
+      const { audio: wav, mime, model: used } = await synthesizeSpeech(text, ttsModel);
       res.setHeader("Content-Type", mime);
       res.setHeader("Cache-Control", "no-store");
-      return res.status(200).send(audio);
+      res.setHeader("X-Model-Used", used);
+      return res.status(200).send(wav);
     }
-    const out = await convertText(text, mode);
-    return res.status(200).json({ out });
+    const { out, model: used } = await convertText(text, mode, model);
+    return res.status(200).json({ out, model: used });
   } catch (e) {
     return res.status(502).json({ error: e.message });
   }
