@@ -7,7 +7,15 @@ const TEXT_MODELS = [
 ];
 const NO_THINKING_MODELS = new Set(["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"]);
 const STT_MODELS = ["gemini-3.5-transcribe", ...TEXT_MODELS];
-const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
+const ELEVEN_MODELS = new Set(["eleven_flash_v2_5", "eleven_v3"]);
+const ELEVEN_VOICE = process.env.ELEVENLABS_VOICE_ID || "EXAVITQu4vr4xnSDxMaL";
+const TTS_MODELS = [
+  "eleven_flash_v2_5",
+  "eleven_v3",
+  "gemini-3.1-flash-tts-preview",
+  "gemini-3.8-flash-tts",
+  "gemini-3.8-flash-lite-tts"
+];
 const TTS_VOICE = "Aoede";
 
 function prioritize(list, preferred) {
@@ -83,9 +91,34 @@ async function audioToThanglish(audio, mimeType, preferredModel) {
   return { out: transcript, model: sttModel };
 }
 
+async function callElevenLabs(text, modelId) {
+  const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${ELEVEN_VOICE}`, {
+    method: "POST",
+    headers: {
+      "xi-api-key": process.env.ELEVENLABS_KEY,
+      "Content-Type": "application/json",
+      "Accept": "audio/mpeg"
+    },
+    body: JSON.stringify({ text, model_id: modelId, language_code: "ta" })
+  });
+  if (!r.ok) {
+    const errText = await r.text();
+    let msg = `ElevenLabs ${r.status}`;
+    try { msg = JSON.parse(errText)?.detail?.message || msg; } catch {}
+    throw new Error(msg);
+  }
+  return { audio: Buffer.from(await r.arrayBuffer()), mime: "audio/mpeg", model: modelId };
+}
+
 async function synthesizeSpeech(text, preferredTtsModel) {
   let lastErr = "TTS failed";
   for (const model of prioritize(TTS_MODELS, preferredTtsModel)) {
+    if (ELEVEN_MODELS.has(model)) {
+      if (!process.env.ELEVENLABS_KEY) { lastErr = "ELEVENLABS_KEY set pannala"; continue; }
+      try { return await callElevenLabs(text, model); }
+      catch (e) { lastErr = e.message || lastErr; continue; }
+    }
+    if (!process.env.GEMINI_KEY) { lastErr = "GEMINI_KEY set pannala"; continue; }
     const { ok, data } = await callGemini(model, {
       contents: [{ parts: [{ text }] }],
       generationConfig: {
@@ -116,7 +149,7 @@ export default async function handler(req, res) {
   const { text, mode, audio, mimeType, model, ttsModel } = req.body || {};
   if (!["toThanglish", "toTamil", "tts", "audioToThanglish"].includes(mode))
     return res.status(400).json({ error: "Bad request" });
-  if (!process.env.GEMINI_KEY)
+  if (mode !== "tts" && !process.env.GEMINI_KEY)
     return res.status(500).json({ error: "GEMINI_KEY set pannala" });
 
   try {

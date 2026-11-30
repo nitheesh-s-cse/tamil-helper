@@ -75,7 +75,7 @@ const $ = id => document.getElementById(id);
 const status = t => $("status").textContent = t || "";
 
 const TEXT_MODELS = ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.8-flash"];
-const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
+const TTS_MODELS = ["eleven_flash_v2_5", "eleven_v3", "gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"];
 let selModel = localStorage.getItem("th_text_model");
 if(!TEXT_MODELS.includes(selModel)) selModel = TEXT_MODELS[0];
 let selTts = localStorage.getItem("th_tts_model");
